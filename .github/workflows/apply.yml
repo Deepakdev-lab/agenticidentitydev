@@ -1,0 +1,80 @@
+name: apply-and-verify
+on:
+  push:
+    branches: [main]
+    paths: ["infra/**", "policy/**", "scripts/**"]
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency: terraform-lab
+
+env:
+  ARM_USE_OIDC: "true"
+  ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+  ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+  ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+  CONFTEST_VERSION: "0.56.0"
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    environment: lab # required reviewers here = human-in-the-loop approval
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "~1.9"
+          terraform_wrapper: false
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Install Conftest
+        run: |
+          curl -sSfL "https://github.com/open-policy-agent/conftest/releases/download/v${CONFTEST_VERSION}/conftest_${CONFTEST_VERSION}_Linux_x86_64.tar.gz" | sudo tar xz -C /usr/local/bin conftest
+
+      - name: Init, plan, policy gate
+        working-directory: infra
+        run: |
+          terraform init -input=false \
+            -backend-config="resource_group_name=${{ vars.TFSTATE_RG }}" \
+            -backend-config="storage_account_name=${{ vars.TFSTATE_SA }}" \
+            -backend-config="container_name=tfstate" \
+            -backend-config="key=agentic-identity.tfstate" \
+            -backend-config="use_oidc=true" -backend-config="use_azuread_auth=true"
+          terraform plan -input=false -out=tfplan -var-file=lab.tfvars
+          terraform show -json tfplan > plan.json
+          conftest test plan.json -p ../policy
+
+      - name: Apply
+        working-directory: infra
+        run: terraform apply -input=false tfplan
+
+      - name: Save outputs
+        working-directory: infra
+        run: terraform output -json > ../tf-output.json
+
+      - name: Lab 1 - agent authenticates
+        run: ./scripts/verify-token.sh
+      - name: Lab 3 - agent-to-agent access and negative test
+        run: ./scripts/verify-agent-to-agent.sh
+      - name: Lab 3 - on-behalf-of (skipped unless test user secrets exist)
+        env:
+          TEST_USER: ${{ secrets.LAB_TEST_USER }}
+          TEST_PASSWORD: ${{ secrets.LAB_TEST_PASSWORD }}
+        run: ./scripts/verify-obo.sh
+      - name: Lab 4 - inventory
+        run: ./scripts/inventory.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agent-inventory
+          path: inventory.csv
+      - name: Lab 5 - sign-in appears in Log Analytics (needs has_entra_p1)
+        if: ${{ vars.HAS_ENTRA_P1 == 'true' }}
+        timeout-minutes: 30
+        run: ./scripts/verify-logs.sh

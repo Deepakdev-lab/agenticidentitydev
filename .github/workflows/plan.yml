@@ -1,0 +1,57 @@
+name: plan
+on:
+  pull_request:
+    paths: ["infra/**", "policy/**", "scripts/**", ".github/workflows/**"]
+
+permissions:
+  id-token: write
+  contents: read
+  pull-requests: write
+
+env:
+  ARM_USE_OIDC: "true"
+  ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+  ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+  ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+  CONFTEST_VERSION: "0.56.0"
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: infra
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "~1.9"
+          terraform_wrapper: false
+
+      - name: Install Conftest
+        run: |
+          curl -sSfL "https://github.com/open-policy-agent/conftest/releases/download/v${CONFTEST_VERSION}/conftest_${CONFTEST_VERSION}_Linux_x86_64.tar.gz" | sudo tar xz -C /usr/local/bin conftest
+
+      - name: Policy unit tests
+        run: conftest verify -p ../policy
+
+      - run: terraform fmt -check -recursive
+
+      - name: Init
+        run: |
+          terraform init -input=false \
+            -backend-config="resource_group_name=${{ vars.TFSTATE_RG }}" \
+            -backend-config="storage_account_name=${{ vars.TFSTATE_SA }}" \
+            -backend-config="container_name=tfstate" \
+            -backend-config="key=agentic-identity.tfstate" \
+            -backend-config="use_oidc=true" -backend-config="use_azuread_auth=true"
+
+      - run: terraform validate
+
+      - name: Plan
+        run: |
+          terraform plan -input=false -out=tfplan -var-file=lab.tfvars
+          terraform show -json tfplan > plan.json
+
+      - name: Policy check on the plan
+        run: conftest test plan.json -p ../policy

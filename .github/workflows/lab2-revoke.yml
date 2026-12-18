@@ -1,0 +1,67 @@
+name: lab2-revoke-test
+on: workflow_dispatch
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency: terraform-lab
+
+env:
+  ARM_USE_OIDC: "true"
+  ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+  ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+  ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+jobs:
+  revoke:
+    runs-on: ubuntu-latest
+    environment: lab
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with: { terraform_version: "~1.9", terraform_wrapper: false }
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Init
+        working-directory: infra
+        run: |
+          terraform init -input=false \
+            -backend-config="resource_group_name=${{ vars.TFSTATE_RG }}" \
+            -backend-config="storage_account_name=${{ vars.TFSTATE_SA }}" \
+            -backend-config="container_name=tfstate" \
+            -backend-config="key=agentic-identity.tfstate" \
+            -backend-config="use_oidc=true" -backend-config="use_azuread_auth=true"
+          terraform output -json > ../tf-output.json
+
+      - name: Capture the secret and a live token BEFORE revoking
+        run: |
+          . scripts/lib.sh
+          S=$(kv_secret "$(out key_vault_name)" "$(out agent_secret_name)")
+          echo "::add-mask::$S"
+          echo "AGENT_SECRET=$S" >> "$GITHUB_ENV"
+          T=$(get_token_retry "$(out tenant_id)" "$(out agent_client_id)" "$S" "https://graph.microsoft.com/.default" | jq -r .access_token)
+          echo "::add-mask::$T"
+          echo "OLD_TOKEN=$T" >> "$GITHUB_ENV"
+
+      - name: Revoke - disable the service principal and remove the secret
+        working-directory: infra
+        run: terraform apply -input=false -auto-approve -var-file=lab.tfvars -var agent_enabled=false -var issue_secret=false
+
+      - name: New token requests are refused
+        run: ./scripts/verify-revoke.sh
+
+      - name: Show that the previously issued token still lives until it expires
+        run: |
+          . scripts/lib.sh
+          exp=$(jwt_payload "$OLD_TOKEN" | jq -r .exp)
+          echo "Old access token expires at $(date -u -d @"$exp")  (revocation does not kill issued tokens)"
+
+      - name: Restore
+        if: always()
+        working-directory: infra
+        run: terraform apply -input=false -auto-approve -var-file=lab.tfvars
